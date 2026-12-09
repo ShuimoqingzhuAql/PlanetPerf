@@ -17,22 +17,73 @@ find_game() {
 }
 
 base_of() {
-    grep 'libunity.so' "/proc/$1/maps" 2>/dev/null \
-        | awk '$3=="00000000"{print $1}' | sort -r | head -1 | cut -d- -f1
+    awk '$3 ~ /^0+$/ && $NF ~ /\/libunity\.so$/ {print $1}' maps 2>/dev/null | sort -r | head -1 | cut -d- -f1
 }
 
+# Exact 64-bit unsigned hex addition via 32-bit limbs (avoids awk 53-bit float precision loss)
 hexadd() {
-    awk -v a="$1" -v b="$2" 'BEGIN{
-        va=0; sa=a; sub(/^0x/,"",sa)
-        for(i=1;i<=length(sa);i++){ c=substr(sa,i,1); va=va*16+(index("0123456789abcdef",tolower(c))-1) }
-        vb=0; sb=b; sub(/^0x/,"",sb)
-        for(i=1;i<=length(sb);i++){ c=substr(sb,i,1); vb=vb*16+(index("0123456789abcdef",tolower(c))-1) }
-        printf "%.0f", va+vb
+    awk -v a="$1" -v b="$2" -v div="${3:-1}" '
+    function hex2limbs(s, out,    n, hi_s, lo_s, i, v) {
+        sub(/^0[xX]/, "", s)
+        n = length(s)
+        lo_s = (n > 8) ? substr(s, n - 7) : s
+        hi_s = (n > 8) ? substr(s, 1, n - 8) : ""
+        v = 0
+        for (i = 1; i <= length(hi_s); i++) v = v * 16 + (index("0123456789abcdef", tolower(substr(hi_s, i, 1))) - 1)
+        out[1] = v
+        v = 0
+        for (i = 1; i <= length(lo_s); i++) v = v * 16 + (index("0123456789abcdef", tolower(substr(lo_s, i, 1))) - 1)
+        out[0] = v
+    }
+    BEGIN {
+        M32 = 4294967296
+        hex2limbs(a, la); hex2limbs(b, lb)
+        lo = la[0] + lb[0]
+        carry = int(lo / M32); lo = lo - carry * M32
+        hi = la[1] + lb[1] + carry
+        if (div == 4) {
+            r = hi % 4
+            hi = int(hi / 4)
+            lo = int((r * M32 + lo) / 4)
+        }
+        # Convert (hi * 2^32 + lo) to exact decimal via 16-bit steps in base 10^9 (< 6.6e13 << 2^53)
+        B = 1000000000
+        d0 = 0; d1 = 0; d2 = 0
+        w[1] = int(hi / 65536); w[2] = hi % 65536
+        w[3] = int(lo / 65536); w[4] = lo % 65536
+        for (k = 1; k <= 4; k++) {
+            t = d0 * 65536 + w[k]; c = int(t / B); d0 = t - c * B
+            t = d1 * 65536 + c;    c = int(t / B); d1 = t - c * B
+            d2 = d2 * 65536 + c
+        }
+        if (d2 > 0) printf "%.0f%09.0f%09.0f", d2, d1, d0
+        else if (d1 > 0) printf "%.0f%09.0f", d1, d0
+        else printf "%.0f", d0
     }'
 }
 
-rd32() { dd if="/proc/$1/mem" bs=1 skip="$2" count=4 2>/dev/null | od -An -tx4 | tr -d ' \n'; }
-wrN()  { printf "$3" | dd of="/proc/$1/mem" bs=1 seek="$2" conv=notrunc 2>/dev/null; }
+# All seeks below are in aligned four-byte words. The working directory pins the
+# procfs entry so a recycled PID cannot redirect a later read or write.
+rd32() {
+    dd if=mem bs=4 skip="$1" count=1 2>/dev/null | od -An -tx1 | awk 'NF == 4 {print $4 $3 $2 $1}'
+}
+wrN() { printf "$2" | dd of=mem bs=4 seek="$1" conv=notrunc 2>/dev/null; }
+
+supported_fps() {
+    case "$1" in 30|60|90|120|144|165|185) return 0 ;; *) return 1 ;; esac
+}
+
+inspect_game() {
+    COMPAT=waiting
+    VALUE=
+    cd "/proc/$PP" 2>/dev/null || return
+    [ "$(tr '\000' '\n' < cmdline | head -1)" = "$GP" ] || return
+    UBASE=$(base_of)
+    case "$UBASE" in '') return ;; *[!0-9A-Fa-f]*) COMPAT=unsupported; return ;; esac
+    SKIP=$(hexadd "$UBASE" "$FPS_OFFSET" 4)
+    VALUE=$(read_fps_value)
+    COMPAT=ready
+}
 
 mov_size() {
     value=$1
@@ -42,23 +93,14 @@ mov_size() {
 }
 
 read_fps_value() {
-    PP=$1
-    UBASE=$(base_of "$PP")
-    [ -z "$UBASE" ] && return 1
-    ADDR=$(hexadd "$UBASE" "$FPS_OFFSET")
-    SKIP=$(awk -v a="$ADDR" 'BEGIN{printf "%.0f",a/4}')
-    dd if="/proc/$PP/mem" bs=4 skip="$SKIP" count=1 2>/dev/null | od -An -tu4 | tr -d ' \n'
+    word=$(rd32 "$SKIP")
+    [ -n "$word" ] && echo "$((0x$word))"
 }
 
 patch_fps() {
-    PP=$1
-    FV=$2
-    [ -z "$PP" ] && return
-    case "$FV" in 30|60|90|120|144|165|185) ;; *) return ;; esac
-    UBASE=$(base_of "$PP")
-    [ -z "$UBASE" ] && return
-    V=$(read_fps_value "$PP")
-    [ "$V" = "$FV" ] && return
+    FV=$1
+    [ "$COMPAT" = ready ] && supported_fps "$FV" || return 1
+    [ "$VALUE" != "$FV" ] || return 0
     case "$FV" in
         30)  B='\x1e\x00\x00\x00' ;;
         60)  B='\x3c\x00\x00\x00' ;;
@@ -68,14 +110,12 @@ patch_fps() {
         165) B='\xa5\x00\x00\x00' ;;
         185) B='\xb9\x00\x00\x00' ;;
     esac
-    ADDR=$(hexadd "$UBASE" "$FPS_OFFSET")
-    SKIP=$(awk -v a="$ADDR" 'BEGIN{printf "%.0f",a/4}')
-    printf "$B" | dd of="/proc/$PP/mem" bs=4 seek="$SKIP" conv=notrunc 2>/dev/null
-    log "fps $V -> $FV pid=$PP"
+    wrN "$SKIP" "$B" && [ "$(read_fps_value)" = "$FV" ] || return 1
+    log "fps $VALUE -> $FV pid=$PP"
 }
 
 patch_resolution() {
-    PP=$1
+    [ "$COMPAT" = ready ] || return
     [ -f "$BASE/res.conf" ] || return
     { read -r RW; read -r RH; read -r RE; } < "$BASE/res.conf" || return
     [ "$RE" = on ] || return
@@ -83,31 +123,69 @@ patch_resolution() {
     case "$RH" in ''|0*|*[!0-9]*) return ;; esac
     [ "$RW" -ge 1 ] && [ "$RW" -le 65535 ] || return
     [ "$RH" -ge 1 ] && [ "$RH" -le 65535 ] || return
-    [ "$(cat "$BASE/res.applied_pid" 2>/dev/null)" = "$PP" ] && return
-    UBASE=$(base_of "$PP")
-    [ -z "$UBASE" ] && return
-
-    SA=$(hexadd "$UBASE" 0x15b3d40); CA=$(hexadd "$UBASE" 0x191a160)
-    SB=$(hexadd "$UBASE" 0x15b3d94); CB=$(hexadd "$UBASE" 0x191a1a0)
-    SC=$(hexadd "$UBASE" 0xda0874);  CC=$(hexadd "$UBASE" 0x191a280)
-    if [ "$(rd32 "$PP" "$SA")" != 29400b01 ] ||
-       [ "$(rd32 "$PP" "$SB")" != b9411261 ] ||
-       [ "$(rd32 "$PP" "$SC")" != 291d5696 ]; then
-        log "resolution word mismatch pid=$PP"
-        return 1
-    fi
-
+    SA=$(hexadd "$UBASE" 0x15b3d40 4)
+    SB=$(hexadd "$UBASE" 0x15b3d94 4)
+    SC=$(hexadd "$UBASE" 0xda0874 4)
+    [ "$(rd32 "$SA")" = 29400b01 ] &&
+        [ "$(rd32 "$SB")" = b9411261 ] &&
+        [ "$(rd32 "$SC")" = 291d5696 ] || return 1
+    CA=$(hexadd "$UBASE" 0x191a160 4)
+    CB=$(hexadd "$UBASE" 0x191a1a0 4)
+    CC=$(hexadd "$UBASE" 0x191a280 4)
     W8=$(mov_size "$RW" 8); H9=$(mov_size "$RH" 9)
     W1=$(mov_size "$RW" 1); H2=$(mov_size "$RH" 2)
     GEOMETRY="${W8}\x68\x12\x01\xb9${H9}\x69\x16\x01\xb9${W1}"
-    wrN "$PP" "$CA" "${GEOMETRY}${H2}\xf3\x66\xf2\x17" &&
-    wrN "$PP" "$CB" "${GEOMETRY}\xf9\x66\xf2\x17" &&
-    wrN "$PP" "$CC" "${W8}${H9}\x88\x26\x1d\x29\x7b\x19\xd2\x17" &&
-    wrN "$PP" "$SA" '\x08\x99\x0d\x14' &&
-    wrN "$PP" "$SB" '\x03\x99\x0d\x14' &&
-    wrN "$PP" "$SC" '\x83\xe6\x2d\x14' || return 1
-    echo "$PP" > "$BASE/res.applied_pid"
+    # Finish all payload writes before publishing any aligned branch instruction.
+    wrN "$CA" "${GEOMETRY}${H2}\xf3\x66\xf2\x17" &&
+    wrN "$CB" "${GEOMETRY}\xf9\x66\xf2\x17" &&
+    wrN "$CC" "${W8}${H9}\x88\x26\x1d\x29\x7b\x19\xd2\x17" &&
+    wrN "$SA" '\x08\x99\x0d\x14' &&
+    wrN "$SB" '\x03\x99\x0d\x14' &&
+    wrN "$SC" '\x83\xe6\x2d\x14' || return 1
     log "resolution ${RW}x${RH} pid=$PP"
+}
+
+daemon_matches() {
+    case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
+    [ -r "/proc/$1/cmdline" ] || return 1
+    args=$(tr '\000' '\n' < "/proc/$1/cmdline" 2>/dev/null) || return 1
+    case "$args" in
+        "sh
+$BASE/watchdog.sh$2"|"/system/bin/sh
+$BASE/watchdog.sh$2") return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+daemon_arg='
+--daemon'
+
+start_daemon() {
+    old=$(cat "$BASE/watchdog.pid" 2>/dev/null)
+    if daemon_matches "$old" "$daemon_arg"; then echo WATCHDOG=already; return 0; fi
+    rm -f "$BASE/watchdog.ready" || return 1
+    sh "$BASE/watchdog.sh" --daemon </dev/null >/dev/null 2>&1 &
+    child=$!
+    echo "$child" > "$BASE/watchdog.pid.tmp" && mv "$BASE/watchdog.pid.tmp" "$BASE/watchdog.pid" || return 1
+    for attempt in 1 2 3 4 5; do
+        if [ "$(cat "$BASE/watchdog.ready" 2>/dev/null)" = "$child" ] && daemon_matches "$child" "$daemon_arg"; then
+            echo WATCHDOG=started
+            return 0
+        fi
+        sleep 1
+    done
+    rm -f "$BASE/watchdog.pid"
+    return 1
+}
+
+stop_daemon() {
+    old=$(cat "$BASE/watchdog.pid" 2>/dev/null)
+    rm -f "$BASE/watchdog.pid" "$BASE/watchdog.ready" || return 1
+    for attempt in 1 2 3 4 5; do
+        daemon_matches "$old" "$daemon_arg" || return 0
+        sleep 1
+    done
+    return 1
 }
 
 status() {
@@ -115,7 +193,7 @@ status() {
     T=$(cat "$BASE/fps.conf" 2>/dev/null)
     [ -z "$T" ] && T=off
     echo "TARGET=$T"
-    if [ -f "$BASE/watchdog.pid" ] && kill -0 "$(cat "$BASE/watchdog.pid" 2>/dev/null)" 2>/dev/null; then
+    if daemon_matches "$(cat "$BASE/watchdog.pid" 2>/dev/null)" "$daemon_arg"; then
         echo WATCHDOG=1
     else
         echo WATCHDOG=0
@@ -137,52 +215,72 @@ status() {
         echo GAME=1
         echo "PID=$PP"
         echo "GAME_PKG=$GP"
-        echo "FPS_VALUE=$(read_fps_value "$PP")"
+        inspect_game
+        echo "COMPAT=$COMPAT"
+        [ "$COMPAT" != ready ] || echo "FPS_VALUE=$VALUE"
     fi
 }
 
 once() {
     FV=${1:-$(cat "$BASE/fps.conf" 2>/dev/null)}
-    case "$FV" in 30|60|90|120|144|165|185) ;; *) echo "PATCH=mismatch"; exit 0 ;; esac
+    supported_fps "$FV" || { echo PATCH=mismatch; return 1; }
     set -- $(find_game)
     PP=${1:-}
     if [ -z "$PP" ]; then
         echo "PATCH=waiting"
         exit 0
     fi
-    UBASE=$(base_of "$PP")
-    if [ -z "$UBASE" ]; then
-        echo "PATCH=waiting"
-        exit 0
-    fi
-    BEFORE=$(read_fps_value "$PP")
-    if [ "$BEFORE" = "$FV" ]; then
-        echo "PATCH=already"
+    GP=$2
+    inspect_game
+    case "$COMPAT" in
+        unsupported) echo PATCH=unsupported; return ;;
+        waiting) echo PATCH=loading; return ;;
+    esac
+    if [ "$VALUE" = "$FV" ]; then
+        echo PATCH=already
+    elif patch_fps "$FV"; then
+        echo PATCH=ok
     else
-        patch_fps "$PP" "$FV"
-        AFTER=$(read_fps_value "$PP")
-        if [ "$AFTER" = "$FV" ]; then
-            echo "PATCH=ok"
-        else
-            echo "PATCH=failed"
-        fi
-        echo "VALUE=$AFTER"
+        echo PATCH=failed
     fi
     echo "PID=$PP"
 }
 
 case "$1" in
     --status) status; exit 0 ;;
-    --once) once "$2"; exit 0 ;;
+    --once) once "$2"; exit $? ;;
+    --start) start_daemon; exit $? ;;
+    --stop) stop_daemon && echo WATCHDOG=stopped; exit $? ;;
+    --check-upgrade)
+        # Older daemons do not observe the stop file and can be between STOP/CONT.
+        for entry in /proc/[0-9]*/cmdline; do
+            pid=${entry#/proc/}; pid=${pid%/cmdline}
+            if daemon_matches "$pid" ""; then
+                echo "旧版守护仍在运行，请重启设备以完成升级"
+                exit 1
+            fi
+        done
+        exit 0 ;;
+    --daemon) ;;
+    *) exit 2 ;;
 esac
 
-while true; do
+for attempt in 1 2 3; do
+    [ "$(cat "$BASE/watchdog.pid" 2>/dev/null)" = "$$" ] && break
+    sleep 1
+done
+[ "$(cat "$BASE/watchdog.pid" 2>/dev/null)" = "$$" ] || exit 1
+echo "$$" > "$BASE/watchdog.ready" || exit 1
+while [ "$(cat "$BASE/watchdog.pid" 2>/dev/null)" = "$$" ]; do
     set -- $(find_game)
-    PP=${1:-}
+    PP=${1:-}; GP=${2:-}
     if [ -n "$PP" ]; then
-        FV=$(cat "$BASE/fps.conf" 2>/dev/null)
-        case "$FV" in 30|60|90|120|144|165|185) patch_fps "$PP" "$FV" ;; esac
-        patch_resolution "$PP"
+        inspect_game
+        if [ "$COMPAT" = ready ]; then
+            FV=$(cat "$BASE/fps.conf" 2>/dev/null)
+            if supported_fps "$FV"; then patch_fps "$FV"; fi
+            patch_resolution
+        fi
     fi
     sleep 1
 done

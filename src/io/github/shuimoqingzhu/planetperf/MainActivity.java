@@ -9,7 +9,6 @@ import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Typeface;
-import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -21,9 +20,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.widget.Button;
-import android.widget.AdapterView;
-import android.widget.ArrayAdapter;
-import android.widget.EditText;
 import android.widget.GridLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -33,7 +29,6 @@ import android.widget.TextView;
 import android.widget.Toast;
 import android.view.animation.DecelerateInterpolator;
 
-import java.util.List;
 import java.util.Locale;
 
 public class MainActivity extends android.app.Activity {
@@ -68,6 +63,7 @@ public class MainActivity extends android.app.Activity {
     private int selectedFps = 120;
     private boolean busy;
     private boolean pendingMeasure;
+    private boolean readingMeasure;
     private boolean syncing;
     private boolean syncedTarget;
     private boolean resLoaded;
@@ -98,11 +94,27 @@ public class MainActivity extends android.app.Activity {
         updateScreenInfo();
         tvMeasure.setText(lastMeasureLine());
         syncIconSwitch();
-        refreshStatus();
+        pendingMeasure = savedInstanceState != null && savedInstanceState.getBoolean("pendingMeasure");
         if (!Prefs.licenseSuppressed(this) && !licenseShown) {
             licenseShown = true;
             showLicense();
         }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean("pendingMeasure", pendingMeasure);
+    }
+
+    private boolean alive() {
+        return !isFinishing() && !isDestroyed();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (resAnimator != null) resAnimator.cancel();
+        super.onDestroy();
     }
 
     @Override
@@ -610,6 +622,13 @@ public class MainActivity extends android.app.Activity {
                     resBody.setAlpha(a.getAnimatedFraction());
                 }
             });
+            resAnimator.addListener(new android.animation.AnimatorListenerAdapter() {
+                @Override public void onAnimationEnd(android.animation.Animator animation) {
+                    lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                    resBody.setLayoutParams(lp);
+                    resBody.setAlpha(1f);
+                }
+            });
             resAnimator.start();
         } else {
             final int start = resBody.getHeight();
@@ -620,7 +639,7 @@ public class MainActivity extends android.app.Activity {
                 @Override public void onAnimationUpdate(ValueAnimator a) {
                     lp.height = (Integer) a.getAnimatedValue();
                     resBody.setLayoutParams(lp);
-                    resBody.setAlpha(a.getAnimatedFraction());
+                    resBody.setAlpha(1f - a.getAnimatedFraction());
                 }
             });
             resAnimator.addListener(new android.animation.AnimatorListenerAdapter() {
@@ -675,7 +694,7 @@ public class MainActivity extends android.app.Activity {
             @Override public void run() {
                 final PatchEngine.Status s = PatchEngine.status(MainActivity.this);
                 main.post(new Runnable() {
-                    @Override public void run() { renderStatus(s); }
+                    @Override public void run() { if (alive()) renderStatus(s); }
                 });
             }
         }, "planetperf-status").start();
@@ -684,8 +703,8 @@ public class MainActivity extends android.app.Activity {
     private void renderStatus(PatchEngine.Status s) {
         if (!s.root) {
             tvFps.setText("--");
-            tvState.setText("Root 未授权");
-            tvDetail.setText("请在 Root 管理器里允许本应用，然后重新打开。");
+            tvState.setText("状态读取失败");
+            tvDetail.setText(s.error.isEmpty() ? "请检查 Root 授权" : s.error);
             return;
         }
         if (s.game && s.fpsValue > 0) tvFps.setText(String.valueOf(s.fpsValue));
@@ -708,7 +727,13 @@ public class MainActivity extends android.app.Activity {
             tvDetail.setText("游戏未运行，目标 " + target + "，启动后自动应用");
         }
 
-        if (!syncedTarget && (s.target == 60 || s.target == 90 || s.target == 120)) {
+        if ("unsupported".equals(s.compatibility)) {
+            tvDetail.setText("无法确定 libunity.so 基址，已跳过写入。");
+        } else if ("waiting".equals(s.compatibility)) {
+            tvDetail.setText("等待游戏加载 libunity.so。");
+        }
+
+        if (!syncedTarget && s.target >= 60) {
             selectedFps = s.target;
             syncedTarget = true;
             Prefs.setFps(this, selectedFps);
@@ -746,7 +771,6 @@ public class MainActivity extends android.app.Activity {
             syncing = false;
             updateResHint(s);
         }
-        if (!s.error.isEmpty() && !s.root) tvDetail.setText(s.error);
     }
 
     private void updateResHint(PatchEngine.Status s) {
@@ -818,6 +842,7 @@ public class MainActivity extends android.app.Activity {
                     @Override public void run() {
                         busy = false;
                         progress.dismiss();
+                        if (!alive()) return;
                         refreshStatus();
                         if (r.ok) {
                             showLaunchGameDialog("已应用", r.message + "\n\n"
@@ -851,7 +876,7 @@ public class MainActivity extends android.app.Activity {
         new MaterialDialog.Builder(this)
                 .title("停止并恢复 30 帧")
                 .message("会停止守护进程，把游戏内存里的帧率写回 30 FPS，"
-                        + "并清除自动应用配置。之后游戏按默认 30 帧运行。")
+                        + "同时清除帧率和分辨率配置。重启游戏后将使用默认分辨率。")
                 .negative("取消", null)
                 .positive("确认", new Runnable() {
                     @Override public void run() { doStop(); }
@@ -869,9 +894,14 @@ public class MainActivity extends android.app.Activity {
                     @Override public void run() {
                         busy = false;
                         progress.dismiss();
-                        selectedFps = 30;
-                        Prefs.setFps(MainActivity.this, 30);
-                        updateFpsChips();
+                        if (!alive()) return;
+                        if (r.ok) {
+                            selectedFps = 30;
+                            Prefs.setFps(MainActivity.this, 30);
+                            updateFpsChips();
+                        }
+                        resLoaded = false;
+                        syncedTarget = false;
                         refreshStatus();
                         new MaterialDialog.Builder(MainActivity.this)
                                 .title(r.ok ? "已恢复" : "恢复失败")
@@ -945,6 +975,7 @@ public class MainActivity extends android.app.Activity {
                     @Override public void run() {
                         busy = false;
                         progress.dismiss();
+                        if (!alive()) return;
                         if (r.ok) {
                             resLoaded = true;
                             resPresetW = 0;
@@ -984,6 +1015,7 @@ public class MainActivity extends android.app.Activity {
                     @Override public void run() {
                         busy = false;
                         progress.dismiss();
+                        if (!alive()) return;
                         if (r.ok) {
                             resLoaded = true;
                             showLaunchGameDialog("分辨率已保存",
@@ -1003,6 +1035,10 @@ public class MainActivity extends android.app.Activity {
 
     private void confirmMeasure() {
         if (busy) return;
+        if (pendingMeasure) {
+            readPendingMeasurement();
+            return;
+        }
         new MaterialDialog.Builder(this)
                 .title("检测实际帧率")
                 .message("请先进入游戏世界，再回到本页点「开始检测」。\n\n"
@@ -1016,21 +1052,41 @@ public class MainActivity extends android.app.Activity {
     }
 
     private void doMeasure() {
-        if (!PatchEngine.startMeasure(this)) {
-            toast("启动检测失败，请确认 Root 已授权");
-            return;
-        }
-        pendingMeasure = true;
-        toast("检测已开始，正在切回游戏；约 12 秒后回到本页");
-        launchGame();
+        if (busy || pendingMeasure) return;
+        busy = true;
+        final MaterialDialog progress = progress("准备检测", "正在请求 Root 授权…");
+        final Context app = getApplicationContext();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final boolean started = PatchEngine.startMeasure(app);
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        busy = false;
+                        progress.dismiss();
+                        if (!alive()) return;
+                        if (!started) {
+                            toast("启动检测失败，请检查 Root 授权");
+                            return;
+                        }
+                        pendingMeasure = true;
+                        toast("检测已开始，正在切回游戏；约 12 秒后回到本页");
+                        launchGame();
+                    }
+                });
+            }
+        }, "planetperf-start-measure").start();
     }
 
     private void readPendingMeasurement() {
+        if (readingMeasure) return;
+        readingMeasure = true;
         new Thread(new Runnable() {
             @Override public void run() {
                 final PatchEngine.Measurement m = PatchEngine.readMeasurement(MainActivity.this);
                 main.post(new Runnable() {
                     @Override public void run() {
+                        if (!alive()) return;
+                        readingMeasure = false;
                         if (!m.ok) {
                             if ("检测还没完成，请再等几秒后回到本页".equals(m.error)) {
                                 toast(m.error);

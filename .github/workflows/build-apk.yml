@@ -34,11 +34,8 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-
-      - name: Install platform and build-tools
-        run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;${BT_VERSION}"
+        with:
+          packages: 'platforms;android-35 build-tools;${{ env.BT_VERSION }}'
 
       - name: Build APK
         run: bash build-ci.sh

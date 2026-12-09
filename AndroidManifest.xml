@@ -62,7 +62,7 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="星布谷地官服 / B服 / 国际服运行时内存补丁：Root 守护直接修改 libunity 帧率，支持 60/90/120/144/165/185 与自定义渲染分辨率。" />
+            android:value="ColorOS 17 普通 120 Hz 应用列表支持星布谷地官服。另提供官服 / B服 / 国际服的 Root 帧率与渲染分辨率设置。" />
         <meta-data
             android:name="xposedminversion"
             android:value="93" />
